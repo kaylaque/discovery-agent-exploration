@@ -1,12 +1,18 @@
 [project]
 name = "discovery-agent"
 version = "0.1.0"
-description = "Research workspace for DiscoveryAgent investigations."
+description = "Research workspace for exploring agent-orchestrator setups that help scientists do discovery work."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = []
+[project.optional-dependencies]
+literature-mcp = ["mcp==2.3.0"]
+
+
+[project.scripts]
+discovery-agent = "discovery_agent.cli:main"
 
 [dependency-groups]
 dev = [
