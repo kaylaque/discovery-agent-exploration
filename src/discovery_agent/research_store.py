@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import tempfile
@@ -155,6 +156,13 @@ def create_run(root: Path, specification: dict) -> str:
             CREATE TABLE memory_entries (entry_id TEXT PRIMARY KEY, kind TEXT NOT NULL,
                 text TEXT NOT NULL, evidence_ids TEXT NOT NULL, validation_status TEXT NOT NULL,
                 supersedes TEXT REFERENCES memory_entries(entry_id), created_at TEXT NOT NULL);
+            CREATE TABLE memory_contradictions (entry_id TEXT NOT NULL
+                REFERENCES memory_entries(entry_id), other_id TEXT NOT NULL
+                REFERENCES memory_entries(entry_id), PRIMARY KEY (entry_id, other_id));
+            CREATE TRIGGER memory_contradictions_no_update BEFORE UPDATE ON memory_contradictions BEGIN
+                SELECT RAISE(ABORT, 'memory contradictions are immutable'); END;
+            CREATE TRIGGER memory_contradictions_no_delete BEFORE DELETE ON memory_contradictions BEGIN
+                SELECT RAISE(ABORT, 'memory contradictions are immutable'); END;
             CREATE TABLE role_calls (call_id TEXT PRIMARY KEY, role TEXT NOT NULL,
                 status TEXT NOT NULL, created_at TEXT NOT NULL, artifact_id TEXT);
             CREATE TABLE decisions (decision_id TEXT PRIMARY KEY, kind TEXT NOT NULL,
@@ -305,6 +313,16 @@ def inspect_run(root: Path) -> dict:
         artifacts = [dict(item) for item in db.execute("SELECT * FROM artifacts ORDER BY sha256")]
         events = [dict(item) for item in db.execute("SELECT * FROM events ORDER BY sequence")]
         memory = [dict(item) for item in db.execute("SELECT * FROM memory_entries ORDER BY rowid")]
+        memory_contradictions = (
+            [dict(item) for item in db.execute(
+                "SELECT entry_id, other_id FROM memory_contradictions ORDER BY rowid"
+            )]
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'memory_contradictions'"
+            ).fetchone()
+            else []
+        )
         provenance = [
             dict(item) for item in db.execute("SELECT * FROM artifact_provenance ORDER BY rowid")
         ]
@@ -337,6 +355,7 @@ def inspect_run(root: Path) -> dict:
         "source_queries": queries,
         "literature_records": records,
         "memory_entries": memory,
+        "memory_contradictions": memory_contradictions,
     }
 
 
@@ -425,19 +444,28 @@ def append_memory(
     evidence_ids: list[str],
     validation_status: str,
     supersedes: str | None = None,
+    *,
+    contradicts: list[str] | None = None,
 ) -> str:
+    if contradicts is None:
+        contradicts = []
     if (
         kind not in {"empirical", "procedural"}
         or not isinstance(text, str)
         or not text.strip()
         or validation_status not in {"validated", "rejected", "unvalidated"}
         or not isinstance(evidence_ids, list)
-        or any(not isinstance(x, str) for x in evidence_ids)
+        or any(not isinstance(x, str) or not x for x in evidence_ids)
         or len(evidence_ids) != len(set(evidence_ids))
+        or (supersedes is not None and (not isinstance(supersedes, str) or not supersedes))
+        or not isinstance(contradicts, list)
+        or any(not isinstance(x, str) or not x for x in contradicts)
+        or len(contradicts) != len(set(contradicts))
+        or supersedes in contradicts
     ):
         raise InvalidContract("invalid memory entry")
-    if kind == "empirical" and (validation_status != "validated" or not evidence_ids):
-        raise InvalidContract("empirical memory requires validated evidence")
+    if kind == "empirical" and validation_status == "validated" and not evidence_ids:
+        raise InvalidContract("validated empirical memory requires evidence")
     entry_id = uuid.uuid4().hex
     with _database(root) as db:
         db.execute("BEGIN IMMEDIATE")
@@ -445,18 +473,50 @@ def append_memory(
         for artifact in evidence_ids:
             if not db.execute("SELECT 1 FROM artifacts WHERE sha256 = ?", (artifact,)).fetchone():
                 raise InvalidContract("unknown evidence")
-        if (
-            supersedes
-            and not db.execute(
-                "SELECT 1 FROM memory_entries WHERE entry_id = ?", (supersedes,)
+            path = _safe(Path(root) / "artifacts" / artifact)
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != artifact:
+                    raise ValueError("artifact integrity failure")
+        if supersedes:
+            previous = db.execute(
+                "SELECT kind FROM memory_entries WHERE entry_id = ?", (supersedes,)
             ).fetchone()
-        ):
-            raise InvalidContract("unknown superseded entry")
+            if previous is None or previous["kind"] != kind:
+                raise InvalidContract("unknown or incompatible superseded entry")
+        for other in contradicts:
+            if not db.execute(
+                "SELECT 1 FROM memory_entries WHERE entry_id = ?", (other,)
+            ).fetchone():
+                raise InvalidContract("unknown contradictory entry")
+        # Older runs predate contradiction links. Creating this table does not alter
+        # their existing immutable entries.
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS memory_contradictions "
+            "(entry_id TEXT NOT NULL REFERENCES memory_entries(entry_id), "
+            "other_id TEXT NOT NULL REFERENCES memory_entries(entry_id), "
+            "PRIMARY KEY (entry_id, other_id))"
+        )
+        db.execute(
+            "CREATE TRIGGER IF NOT EXISTS memory_contradictions_no_update "
+            "BEFORE UPDATE ON memory_contradictions BEGIN "
+            "SELECT RAISE(ABORT, 'memory contradictions are immutable'); END"
+        )
+        db.execute(
+            "CREATE TRIGGER IF NOT EXISTS memory_contradictions_no_delete "
+            "BEFORE DELETE ON memory_contradictions BEGIN "
+            "SELECT RAISE(ABORT, 'memory contradictions are immutable'); END"
+        )
         db.execute(
             "INSERT INTO memory_entries VALUES (?, ?, ?, ?, ?, ?, ?)",
             (entry_id, kind, text, json.dumps(evidence_ids), validation_status, supersedes, _now()),
         )
-        _event(db, "memory_appended", {"entry_id": entry_id, "supersedes": supersedes})
+        db.executemany(
+            "INSERT INTO memory_contradictions VALUES (?, ?)",
+            ((entry_id, other) for other in contradicts),
+        )
+        _event(db, "memory_appended", {
+            "entry_id": entry_id, "supersedes": supersedes, "contradicts": contradicts
+        })
     return entry_id
 
 
@@ -646,22 +706,83 @@ def cache_key(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def role_memory(root: Path) -> list[dict]:
-    """Return validated current-run entries, excluding validated superseded entries."""
-    inspect_run(root)
+def role_memory(
+    root: Path,
+    query: str | None = None,
+    *,
+    limit: int = 20,
+    max_chars: int = 12000,
+    include_unvalidated: bool = False,
+) -> list[dict]:
+    """Return bounded, relevant current-run memory with its original validation labels."""
+    if (
+        (query is not None and not isinstance(query, str))
+        or type(limit) is not int or not 0 <= limit <= 100
+        or type(max_chars) is not int or not 0 <= max_chars <= 64000
+        or type(include_unvalidated) is not bool
+    ):
+        raise InvalidContract("invalid memory retrieval options")
+    if not limit or not max_chars:
+        return []
+    terms = list(dict.fromkeys(re.findall(r"\w+", (query or "").lower())))[:16]
     with _database(root) as db:
+        statuses = ("validated", "unvalidated") if include_unvalidated else ("validated",)
+        placeholders = ",".join("?" for _ in statuses)
+        relevance = ""
+        params = list(statuses)
+        if terms:
+            relevance = " AND (" + " OR ".join("instr(lower(m.text), ?) > 0" for _ in terms) + ")"
+            params.extend(terms)
         rows = db.execute(
-            "SELECT m.* FROM memory_entries AS m WHERE m.validation_status = ? "
+            f"SELECT m.* FROM memory_entries AS m WHERE m.validation_status IN ({placeholders}) "
             "AND NOT EXISTS (SELECT 1 FROM memory_entries AS newer "
-            "WHERE newer.supersedes = m.entry_id AND newer.validation_status = ?) "
-            "ORDER BY m.rowid",
-            ("validated", "validated"),
+            "WHERE newer.supersedes = m.entry_id AND "
+            "(newer.validation_status = 'validated' OR "
+            "(m.validation_status = 'unvalidated' AND newer.validation_status = 'unvalidated'))) "
+            + relevance + " ORDER BY m.rowid DESC LIMIT 500",
+            params,
         ).fetchall()
-    entries = []
-    for row in rows:
-        item = dict(row)
-        item["evidence_ids"] = json.loads(item["evidence_ids"])
-        entries.append(item)
+        if terms:
+            rows = sorted(
+                rows, key=lambda row: sum(term in row["text"].lower() for term in terms),
+                reverse=True,
+            )
+        has_links = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_contradictions'"
+        ).fetchone()
+        entries = []
+        size = 2
+        verified = set()
+        for row in rows:
+            item = dict(row)
+            item["evidence_ids"] = json.loads(item["evidence_ids"])
+            item["contradicts"] = []
+            if has_links:
+                item["contradicts"] = [
+                    link[0] for link in db.execute(
+                        "SELECT other_id FROM memory_contradictions WHERE entry_id = ? "
+                        "UNION SELECT entry_id FROM memory_contradictions WHERE other_id = ? "
+                        "ORDER BY 1", (item["entry_id"], item["entry_id"])
+                    )
+                ]
+            item_size = len(json.dumps(item)) + (2 if entries else 0)
+            if size + item_size > max_chars:
+                continue
+            for artifact in item["evidence_ids"]:
+                if artifact not in verified:
+                    if not db.execute(
+                        "SELECT 1 FROM artifacts WHERE sha256 = ?", (artifact,)
+                    ).fetchone():
+                        raise InvalidContract("unknown evidence")
+                    path = _safe(Path(root) / "artifacts" / artifact)
+                    with path.open("rb") as stream:
+                        if hashlib.file_digest(stream, "sha256").hexdigest() != artifact:
+                            raise ValueError("artifact integrity failure")
+                    verified.add(artifact)
+            entries.append(item)
+            size += item_size
+            if len(entries) == limit:
+                break
     return entries
 
 

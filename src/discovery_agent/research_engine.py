@@ -159,7 +159,7 @@ def acquire_corpus(question_path: Path, output: Path, languages, credentials=Non
 
 
 def run_demo(
-    root: Path, question_path: Path, corpus, run_count: int, model: str = "opencode-go/qwen3.6-plus"
+    root: Path, question_path: Path, corpus, run_count: int, model: str = "openai-codex/gpt-6.2-sol"
 ) -> dict:
     """Fresh B run, then fresh C with the same scope; freezes and evaluates outside the runs."""
     from discovery_agent.research_evaluation import evaluate

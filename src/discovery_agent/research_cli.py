@@ -152,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     demo.add_argument("--question", type=Path, required=True)
     demo.add_argument("--corpus", type=Path)
     demo.add_argument("--run-count", type=int, choices=[1, 2], required=True)
-    demo.add_argument("--model", default="opencode-go/qwen3.6-plus")
+    demo.add_argument("--model", default="openai-codex/gpt-6.2-sol")
     compare = sub.add_parser("compare")
     compare.add_argument("--runs", nargs="+", type=Path, required=True)
     compare.add_argument("--output", type=Path, required=True)

@@ -14,6 +14,16 @@ A *setup* is one complete configuration of the orchestrator, not a single prompt
 
 The point of the repo is to build several setups, run them against the same scientific tasks, and keep the comparison honest — same tasks, recorded cost, recorded failures — instead of judging orchestration by how good a transcript reads.
 
+### Model routing consideration
+
+For both discovery and evaluation orchestration, consider
+`openai-codex/gpt-6.1-terra` at low thinking as the default coding agent. Route
+very simple coding tasks to `openai-codex/gpt-6-luna` when appropriate, while
+retaining the same verification and independent-evaluation requirements. Record
+the task, routing decision, model and reasoning level in each run's trace.
+This is a design consideration, not an implemented routing policy or a measured
+claim about model quality or cost.
+
 ## Status
 
 Synthetic offline pilot in progress. The fixed workflow computes FASTQ summaries and
@@ -45,6 +55,20 @@ uv sync
 uv run python -c "import discovery_agent; print(discovery_agent.__version__)"
 ```
 
+For a bounded synthetic hypothesis cycle using GPT-6.2 Sol at low thinking,
+initialize a fresh dummy run and execute:
+
+```sh
+uv run discovery-agent dummy-init --root /tmp/discovery-cycle
+uv run python scripts/run-ont-hypothesis-loop.py --run /tmp/discovery-cycle \
+  --output /tmp/discovery-cycle-evaluator/agent-trace.json
+```
+
+The baseline uses bounded host evidence checks. Add `--variant reviewed` to
+include an internal reviewer. The trace records calls, evidence, claims and
+the stopping reason. This synthetic workflow does not identify organisms or
+prove a biological discovery.
+
 ### Synthetic pilot protocol
 
 Use only generated dummy inputs; never use confidential data in this pilot.
@@ -66,14 +90,9 @@ evidence path, and evaluate that copy against the original oracle. The relevant
 checks must fail. These checks exercise the prototype, not scientific identification
 or confidentiality. The oracle is outside the run, but there is no OS-level isolation.
 
-OMP 18.19.0's model catalog did not expose explicit model availability and tool
-capability, so `scripts/run-dummy-pilot.py` fails closed with `provider_unverified`
-without starting a hosted run. The restricted extension was loaded in RPC mode:
-`--no-tools` retained exactly its three tools and no built-in tools. This is not
-an OS security boundary. Static inspection of the native adapter shows an
-`omp/<version>` user agent and an `x-opencode-session` derived from session or
-cache affinity; inference remains untested. Confidential preflight returns
-`confidential execution not ready`.
+The hosted pilot accepts only the allowlisted synthetic fixture and the configured
+GPT-6.2 Sol model. Its tool restrictions are not an OS security boundary.
+Confidential preflight returns `confidential execution not ready`.
 
 ### Public FASTQ preparation
 
@@ -114,10 +133,23 @@ Project skills live in `.agents/skills/` and load automatically:
   `.agents/skills/show-me-your-work/scripts/log.sh <log> <phase> <decision> <why> <evidence> <result>`.
 - `create-verification-skill` generates `verify-<surface>` skills that drive a real
   entry point and capture evidence.
+- `evaluate-agent-setups` guides blinded comparisons of discovery-agent setups.
+- `research` investigates questions against primary sources.
+- `grill-with-docs` sharpens designs using the `grilling` and `domain-modeling` skills.
+- `benchmark-checklist` and `principle-explain-the-number` vet measured results.
 
-User-level skills installed for this workspace: `benchmark-checklist`,
-`principle-explain-the-number`, `principle-build-the-lever`, `blast-radius`,
-`technical-writing`, `unslop` (from [pstack](https://github.com/cursor/plugins), MIT).
+- `retro` reviews coding sessions for environment improvements; `writing-for-agents`
+  supplies its writing guidance.
+- `create-formal-verification-skill`, `maintain-verification-skill`, and
+  `maintain-formal-verification-skill` cover verification skill lifecycle.
+- `simplified-technical-english` rewrites technical text for clarity; its bundled
+  linter is optional.
+
+The evaluation, benchmarking, and number-explanation skills are adapted or copied
+from [pstack](https://github.com/cursor/plugins); the research and design skills
+are from [mattpocock/skills](https://github.com/mattpocock/skills) (both MIT).
+User-level skills also listed for this workspace: `principle-build-the-lever`,
+`blast-radius`, `technical-writing`, and `unslop`.
 
 ## Conventions (proposed)
 

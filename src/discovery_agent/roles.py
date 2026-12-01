@@ -13,13 +13,14 @@ from discovery_agent.research_store import (
     begin_model_call,
     complete_model_call,
     register_artifact,
+    role_memory,
     run_status,
 )
 
 _ALLOWED_ROLES = {"steward", "director", "reporter", "auditor"}
 _RESULT_LIMIT = 64 * 1024
 _PROFILE = "wetlab-public"
-_MODEL = "opencode-go/qwen3.6-plus"
+_MODEL = "openai-codex/gpt-6.2-sol"
 _STAGE_SECONDS = 180
 _EXTENSION = Path(__file__).resolve().parent.parent.parent / "integrations/omp/research-role.ts"
 _FLAGS = [
@@ -33,7 +34,10 @@ _FLAGS = [
     "--no-context-files",
     "--no-title",
     "--no-session",
-    "--no-tools",
+    "--tools",
+    "submit_role_result",
+    "--no-lsp",
+    "--no-pty",
 ]
 
 
@@ -49,6 +53,8 @@ def _payload_type(payload):
         key in parameters for key in ("path", "executable", "shell", "command", "endpoint", "url")
     ):
         raise InvalidContract("role payload contains forbidden parameters")
+    if "working_memory" in payload:
+        raise InvalidContract("working_memory is reserved for current-run memory")
     for key in ("path", "executable", "shell", "command", "endpoint", "url"):
         if key in payload:
             raise InvalidContract("role payload contains forbidden parameter")
@@ -69,11 +75,20 @@ def run_role(root: Path, role: str, payload: dict) -> dict:
         raise ValueError("run_not_running")
     call_id = begin_model_call(root, role)
     workspace = root / "workspaces" / call_id
-    workspace.mkdir(parents=True, exist_ok=False)
     result_path = workspace / "result.json"
     started = time.monotonic()
     try:
-        exit_code = spawn_role_process(call_id, root, role, payload, workspace)
+        workspace.mkdir(parents=True, exist_ok=False)
+        role_payload = {
+            **payload,
+            "working_memory": role_memory(root, include_unvalidated=True),
+        }
+        brief = register_artifact(
+            root,
+            json.dumps(role_payload, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+            {"kind": "role_brief", "role": role, "call_id": call_id, "model": _MODEL},
+        )
+        exit_code = spawn_role_process(call_id, root, role, role_payload, workspace)
         elapsed = time.monotonic() - started
     except BaseException:
         _journal_failure(root, call_id, role, "interrupted")
@@ -88,7 +103,8 @@ def run_role(root: Path, role: str, payload: dict) -> dict:
     artifact = register_artifact(
         root,
         content,
-        {"kind": "role_result", "role": role, "call_id": call_id, "elapsed_seconds": elapsed},
+        {"kind": "role_result", "role": role, "call_id": call_id, "elapsed_seconds": elapsed,
+         "model": _MODEL, "brief_artifact_id": brief["artifact_id"]},
     )
     try:
         complete_model_call(root, call_id, artifact["artifact_id"])
@@ -126,7 +142,8 @@ def _live_launcher(call_id, root, role, payload, workspace):
     executable = find_omp()
     if not executable:
         raise ValueError("omp_not_installed")
-    environment = {**os.environ, "DISCOVERY_ROLE_PAYLOAD": json.dumps(payload, ensure_ascii=False)}
+    environment = {**os.environ, "DISCOVERY_ROLE_PAYLOAD": json.dumps(payload, ensure_ascii=False),
+                   "DISCOVERY_ROLE_RUN": str(Path(root).resolve()), "DISCOVERY_ROLE_CALL": call_id}
     process = subprocess.Popen(
         [
             executable,
@@ -134,6 +151,8 @@ def _live_launcher(call_id, root, role, payload, workspace):
             _PROFILE,
             "--model",
             _MODEL,
+            "--thinking",
+            "low",
             *_FLAGS,
             "-e",
             str(_EXTENSION),

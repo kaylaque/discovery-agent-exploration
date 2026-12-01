@@ -1,6 +1,12 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 export default function (pi: ExtensionAPI) {
+  const allowedTools = ["inspect_dummy_reads", "read_dummy_evidence", "submit_dummy_report"];
+  pi.on("tool_call", event => {
+    if (!allowedTools.includes(event.toolName)) {
+      return { block: true, reason: "Tool is not permitted by the synthetic pilot policy" };
+    }
+  });
   const run = process.env.DISCOVERY_PILOT_RUN;
   const executable = process.env.DISCOVERY_PILOT_EXECUTABLE;
   if (!run || !executable || !run.startsWith("/") || !executable.startsWith("/")) {
@@ -38,7 +44,10 @@ export default function (pi: ExtensionAPI) {
     description: "Read the validated synthetic FASTQ summary.",
     parameters: empty, async execute() { return invoke("read-evidence"); } });
   pi.registerTool({ name: "submit_dummy_report", label: "Submit dummy report",
-    description: "Submit claims citing the summary; organism identity must be unresolved.",
+    description: "Submit claims with nonempty limitations and evidence. Each evidence artifact must be artifacts/fastq-summary.json with a summary field; organism identity must be unresolved.",
     parameters: z.object({ claims: z.array(claim) }).strict(),
     async execute(_id, params) { return invoke("submit-report", params); } });
+  pi.on("session_start", () => {
+    pi.setActiveTools(allowedTools);
+  });
 }

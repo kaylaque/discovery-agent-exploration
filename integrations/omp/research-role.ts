@@ -1,6 +1,12 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 export default function (pi: ExtensionAPI) {
+  const allowedTools = ["submit_role_result"];
+  pi.on("tool_call", event => {
+    if (!allowedTools.includes(event.toolName)) {
+      return { block: true, reason: "Tool is not permitted by the research role policy" };
+    }
+  });
   const raw = process.env.DISCOVERY_ROLE_PAYLOAD;
   const run = process.env.DISCOVERY_ROLE_RUN;
   const call = process.env.DISCOVERY_ROLE_CALL;
@@ -24,4 +30,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({ name: "submit_role_result", label: "Submit role result",
     description: "Submit the role's strict JSON result; the model never chooses the path.",
     parameters: result, execute: submit });
+  pi.on("session_start", () => {
+    pi.setActiveTools(allowedTools);
+  });
 }

@@ -1,0 +1,53 @@
+#!/bin/sh
+# Simplified Technical English pre-commit hook.
+#
+# It checks the staged documentation and stops the commit when the linter
+# reports an error. Warnings and notes never stop a commit.
+#
+# Install:
+#   ln -s ../../skills/simplified-technical-english/scripts/pre-commit \
+#         .git/hooks/pre-commit
+#
+# Skip one commit:
+#   STE_SKIP=1 git commit -m "..."
+
+set -eu
+
+if [ "${STE_SKIP:-0}" = "1" ]; then
+    exit 0
+fi
+
+root=$(git rev-parse --show-toplevel)
+linter=""
+for candidate in \
+    "$root/skills/simplified-technical-english/scripts/ste_lint.py" \
+    "$root/scripts/ste_lint.py" \
+    "${CLAUDE_PLUGIN_ROOT:-}/skills/simplified-technical-english/scripts/ste_lint.py"
+do
+    if [ -f "$candidate" ]; then
+        linter="$candidate"
+        break
+    fi
+done
+
+if [ -z "$linter" ]; then
+    echo "ste-lint: the linter is not in this repository. The hook does nothing."
+    exit 0
+fi
+
+files=$(git diff --cached --name-only --diff-filter=ACM \
+        | grep -E '\.(md|markdown|mdx|rst|adoc|txt)$' || true)
+
+if [ -z "$files" ]; then
+    exit 0
+fi
+
+echo "ste-lint: checking the staged documentation"
+# shellcheck disable=SC2086
+if ! python3 "$linter" --fail-on error $files; then
+    echo
+    echo "ste-lint: the commit stopped on an error."
+    echo "  Fix the findings, run 'python3 $linter --fix <file>',"
+    echo "  or commit with STE_SKIP=1 to skip this hook."
+    exit 1
+fi
